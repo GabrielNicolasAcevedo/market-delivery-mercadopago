@@ -117,7 +117,6 @@ export const mercadopagoWebhook = async (req: Request, res: Response) => {
             return res.sendStatus(500);
         }
 
-        const statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
         await prisma.$transaction(async (transaction) => {
             const result = await transaction.order.updateMany({
                 where: {
@@ -126,15 +125,7 @@ export const mercadopagoWebhook = async (req: Request, res: Response) => {
                 },
                 data: {
                     isPaid: true,
-                    status: "Confirmed",
-                    statusHistory: [
-                        ...statusHistory,
-                        {
-                            status: "Confirmed",
-                            note: "Payment approved by Mercado Pago",
-                            timestamp: new Date().toISOString(),
-                        },
-                    ],
+                    status: "Placed",
                 },
             });
 

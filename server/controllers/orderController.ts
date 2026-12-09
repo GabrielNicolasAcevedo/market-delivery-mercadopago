@@ -37,11 +37,18 @@ export const createOrder = async (req: Request, res: Response) => {
 
     let checkoutUrls: { frontendUrl: string; notificationUrl: string } | undefined;
     if (paymentMethod === "card") {
-        const backendUrl = process.env.BACKEND_URL;
-        const frontendUrl = process.env.FRONTEND_URL;
+        const backendUrl = process.env.BACKEND_URL || process.env.SERVER_URL;
+        const frontendUrl = process.env.FRONTEND_URL || process.env.CLIENT_URL;
 
         if (!preference || !backendUrl || !frontendUrl) {
-            console.error("Mercado Pago checkout configuration is incomplete");
+            const missingConfiguration = [
+                !preference && "MP_ACCESS_TOKEN",
+                !backendUrl && "BACKEND_URL (or SERVER_URL)",
+                !frontendUrl && "FRONTEND_URL (or CLIENT_URL)",
+            ].filter(Boolean);
+            console.error("Mercado Pago checkout configuration is incomplete", {
+                missing: missingConfiguration,
+            });
             return res.status(500).json({ message: "Payment service is not configured" });
         }
 
@@ -106,6 +113,18 @@ export const createOrder = async (req: Request, res: Response) => {
     })
 
     if (checkoutUrls && preference) {
+        const frontendUrl = new URL(checkoutUrls.frontendUrl);
+        const returnUrls = frontendUrl.protocol === "https:"
+            ? {
+                back_urls: {
+                    success: `${checkoutUrls.frontendUrl}/orders?clearCart=true`,
+                    failure: `${checkoutUrls.frontendUrl}/checkout`,
+                    pending: `${checkoutUrls.frontendUrl}/checkout`,
+                },
+                auto_return: "approved",
+            }
+            : {};
+
         const preferenceResponse = await preference.create({
             body: {
                 items: [
@@ -122,13 +141,8 @@ export const createOrder = async (req: Request, res: Response) => {
                     default_installments: 1,
                 },
                 external_reference: order.id,
-                back_urls: {
-                    success: `${checkoutUrls.frontendUrl}/orders?clearCart=true`,
-                    failure: `${checkoutUrls.frontendUrl}/checkout`,
-                    pending: `${checkoutUrls.frontendUrl}/checkout`,
-                },
-                auto_return: "approved",
                 notification_url: checkoutUrls.notificationUrl,
+                ...returnUrls,
             },
         });
 
