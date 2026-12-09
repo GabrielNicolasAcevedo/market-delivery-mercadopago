@@ -9,11 +9,20 @@ import {
 import { prisma } from "../config/prisma.js";
 import { inngest } from "../inngest/index.js";
 
-const client = new MercadoPagoConfig({
-    accessToken: process.env.MP_ACCESS_TOKEN!,
-});
+const paymentClient = process.env.MP_ACCESS_TOKEN
+    ? new Payment(new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN }))
+    : undefined;
 
-const paymentClient = new Payment(client);
+const isOrderItem = (item: unknown): item is { product: string; quantity: number } =>
+    item !== null &&
+    typeof item === "object" &&
+    !Array.isArray(item) &&
+    "product" in item &&
+    typeof item.product === "string" &&
+    "quantity" in item &&
+    typeof item.quantity === "number" &&
+    Number.isInteger(item.quantity) &&
+    item.quantity > 0;
 
 export const mercadopagoWebhook = async (req: Request, res: Response) => {
     try {
@@ -21,13 +30,18 @@ export const mercadopagoWebhook = async (req: Request, res: Response) => {
         const signature = req.headers["x-signature"];
         const requestId = req.headers["x-request-id"];
         const dataId = req.query["data.id"];
+        const notificationType = req.query.type ?? req.body?.type;
 
-        if (!secret || typeof signature !== "string" ||
+        if (!secret) {
+            console.error("Mercado Pago webhook is missing MP_WEBHOOK_SECRET");
+            return res.sendStatus(500);
+        }
+
+        if (typeof signature !== "string" ||
             typeof requestId !== "string" || typeof dataId !== "string") {
             return res.sendStatus(400);
         }
 
-        // Verify that the notification comes from Mercado Pago.
         WebhookSignatureValidator.validate({
             xSignature: signature,
             xRequestId: requestId,
@@ -35,12 +49,15 @@ export const mercadopagoWebhook = async (req: Request, res: Response) => {
             secret,
         });
 
-        // Only process payment notifications.
-        if (req.query.type !== "payment") {
+        if (notificationType !== "payment") {
             return res.sendStatus(200);
         }
 
-        // Retrieve the actual payment from Mercado Pago.
+        if (!paymentClient) {
+            console.error("Mercado Pago webhook is missing MP_ACCESS_TOKEN");
+            return res.sendStatus(500);
+        }
+
         const payment = await paymentClient.get({ id: dataId });
 
         if (payment.status !== "approved") {
@@ -50,72 +67,120 @@ export const mercadopagoWebhook = async (req: Request, res: Response) => {
         const orderId = payment.external_reference;
 
         if (!orderId) {
-            return res.sendStatus(400);
+            console.error("Approved Mercado Pago payment has no external_reference", {
+                paymentId: dataId,
+                requestId,
+            });
+            return res.sendStatus(200);
         }
 
-        // Find the corresponding order.
         const order = await prisma.order.findUnique({
             where: { id: orderId },
         });
 
         if (!order) {
-            return res.sendStatus(404);
-        }
-
-        // Confirm that the payment matches the order.
-        const paidAmount = Math.round(Number(payment.transaction_amount) * 100);
-        const orderAmount = Math.round(order.total * 100);
-
-        if (payment.currency_id !== "ARS" || paidAmount !== orderAmount) {
-            console.error("Payment amount or currency does not match order:", orderId);
-            return res.sendStatus(400);
-        }
-
-        // Mark as paid only once. This prevents duplicate stock deductions.
-        const result = await prisma.order.updateMany({
-            where: {
-                id: orderId,
-                isPaid: false,
-            },
-            data: {
-                isPaid: true,
-            },
-        });
-
-        // Another notification may already have processed this payment.
-        if (result.count === 0) {
+            console.error("Mercado Pago payment references an unknown order", {
+                paymentId: dataId,
+                orderId,
+                requestId,
+            });
             return res.sendStatus(200);
         }
 
-        // Decrease stock.
-        const orderItems = Array.isArray(order.items) ? order.items as any[] : [];
+        const paidAmount = Number(payment.transaction_amount);
+        const orderAmount = Math.round(order.total * 100);
 
-        for (const item of orderItems) {
-            await prisma.product.update({
-                where: { id: item.product },
-                data: { stock: { decrement: item.quantity } },
+        if (
+            payment.currency_id !== "ARS" ||
+            !Number.isFinite(paidAmount) ||
+            Math.round(paidAmount * 100) !== orderAmount
+        ) {
+            console.error("Mercado Pago payment amount or currency does not match order", {
+                paymentId: dataId,
+                orderId,
+                requestId,
+            });
+            return res.sendStatus(200);
+        }
+
+        const orderItems = order.items;
+        if (
+            !Array.isArray(orderItems) ||
+            orderItems.length === 0 ||
+            !orderItems.every(isOrderItem)
+        ) {
+            console.error("Order has invalid items; cannot apply Mercado Pago payment", {
+                paymentId: dataId,
+                orderId,
+                requestId,
+            });
+            return res.sendStatus(500);
+        }
+
+        const statusHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+        await prisma.$transaction(async (transaction) => {
+            const result = await transaction.order.updateMany({
+                where: {
+                    id: orderId,
+                    OR: [{ isPaid: false }, { isPaid: null }],
+                },
+                data: {
+                    isPaid: true,
+                    status: "Confirmed",
+                    statusHistory: [
+                        ...statusHistory,
+                        {
+                            status: "Confirmed",
+                            note: "Payment approved by Mercado Pago",
+                            timestamp: new Date().toISOString(),
+                        },
+                    ],
+                },
             });
 
+            if (result.count === 0) {
+                return;
+            }
+
+            for (const item of orderItems) {
+                await transaction.product.update({
+                    where: { id: item.product },
+                    data: { stock: { decrement: item.quantity } },
+                });
+            }
+        });
+
+        for (const item of orderItems) {
             await inngest.send({
                 name: "inventory/stock.updated",
+                id: `mp-stock-${orderId}-${item.product}`,
                 data: { productId: item.product },
             });
         }
 
-        // Trigger order fulfillment.
         await inngest.send({
             name: "order/placed",
+            id: `mp-order-placed-${orderId}`,
             data: { orderId },
         });
 
+        console.info("Mercado Pago payment processed", {
+            paymentId: dataId,
+            orderId,
+            requestId,
+        });
         return res.sendStatus(200);
 
     } catch (error) {
-    if (error instanceof InvalidWebhookSignatureError) {
-        return res.sendStatus(401);
-    }
+        if (error instanceof InvalidWebhookSignatureError) {
+            console.warn("Rejected Mercado Pago webhook signature", {
+                requestId: error.requestId,
+                reason: error.reason,
+            });
+            return res.sendStatus(401);
+        }
 
-    console.error("Mercado Pago webhook error:", error);
-    return res.sendStatus(500);
-}
+        console.error("Mercado Pago webhook error:", error);
+        return res.sendStatus(500);
+    }
 };

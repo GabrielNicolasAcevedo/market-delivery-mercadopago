@@ -3,53 +3,90 @@ import { prisma } from "../config/prisma.js";
 import { inngest } from "../inngest/index.js";
 import { MercadoPagoConfig, Preference } from "mercadopago";
 
-const client = new MercadoPagoConfig({
-    accessToken: process.env.MP_ACCESS_TOKEN!,
-});
-
-const preference = new Preference(client);
+const preference = process.env.MP_ACCESS_TOKEN
+    ? new Preference(new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN }))
+    : undefined;
 
 // Create order
 // POST /api/orders
 export const createOrder = async (req: Request, res: Response) => {
-    const { items, shippingAddress, paymentMethod } = req.body
+    const { items, shippingAddress, paymentMethod } = req.body ?? {};
 
-    // Check if order items are empty
-    if (!items || items.length === 0) {
+    if (!Array.isArray(items) || items.length === 0) {
         return res.status(400).json({ message: "No order items" })
     }
 
-    // Look up actual prices from the database
-    const productIds = items.map((i: any) => i.product);
-    const products = await prisma.product.findMany({ where: { id: { in: productIds } } })
-    const productMap: Record<string, (typeof products)[0]> = {}
+    if (paymentMethod !== "card" && paymentMethod !== "cash") {
+        return res.status(400).json({ message: "Invalid payment method" });
+    }
 
-    products.forEach((p: any) => (productMap[p.id] = p))
-
-    // Check if product is in stock
+    const quantities = new Map<string, number>();
     for (const item of items) {
-        const product = productMap[item.product]
-        if (!product || (product.stock ?? 0) < item.quantity) {
+        if (
+            !item ||
+            typeof item.product !== "string" ||
+            item.product.trim().length === 0 ||
+            !Number.isInteger(item.quantity) ||
+            item.quantity <= 0
+        ) {
+            return res.status(400).json({ message: "Invalid order items" });
+        }
+
+        quantities.set(item.product, (quantities.get(item.product) ?? 0) + item.quantity);
+    }
+
+    let checkoutUrls: { frontendUrl: string; notificationUrl: string } | undefined;
+    if (paymentMethod === "card") {
+        const backendUrl = process.env.BACKEND_URL;
+        const frontendUrl = process.env.FRONTEND_URL;
+
+        if (!preference || !backendUrl || !frontendUrl) {
+            console.error("Mercado Pago checkout configuration is incomplete");
+            return res.status(500).json({ message: "Payment service is not configured" });
+        }
+
+        try {
+            new URL(backendUrl);
+            new URL(frontendUrl);
+        } catch {
+            console.error("Mercado Pago checkout URLs are invalid");
+            return res.status(500).json({ message: "Payment service is not configured" });
+        }
+
+        checkoutUrls = {
+            frontendUrl: frontendUrl.replace(/\/+$/, ""),
+            notificationUrl: `${backendUrl.replace(/\/+$/, "")}/api/mercadopago/webhook`,
+        };
+    }
+
+    const productIds = [...quantities.keys()];
+    const products = await prisma.product.findMany({ where: { id: { in: productIds } } })
+    const productMap = new Map(products.map((product) => [product.id, product]));
+
+    for (const [productId, quantity] of quantities) {
+        const product = productMap.get(productId)
+        if (!product || (product.stock ?? 0) < quantity) {
             return res.status(404).json({ message: "Product out of stock" });
         }
     }
 
-    const orderItems = items.map((item: any) => {
-        const dbProduct = productMap[item.product];
-
-        if (!dbProduct) throw new Error(`Product ${item.product} not found`);
+    const orderItems = [...quantities].map(([productId, quantity]) => {
+        const dbProduct = productMap.get(productId);
+        if (!dbProduct) {
+            throw new Error(`Product ${productId} not found`);
+        }
 
         return {
             product: dbProduct.id,
             name: dbProduct.name,
             image: dbProduct.image,
             price: dbProduct.price,
-            quantity: item.quantity,
+            quantity,
             unit: dbProduct.unit,
         };
     });
 
-    const subtotal = orderItems.reduce((sum: number, item: any) => sum + item.price * item.quantity, 0);
+    const subtotal = orderItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
     const deliveryFee = subtotal > 20 ? 0 : 2;
     const tax = Math.round(subtotal * 0.08 * 100) / 100;
     const total = Math.round((subtotal + deliveryFee + tax) * 100) / 100;
@@ -68,7 +105,7 @@ export const createOrder = async (req: Request, res: Response) => {
         }
     })
 
-    if (paymentMethod === "card") {
+    if (checkoutUrls && preference) {
         const preferenceResponse = await preference.create({
             body: {
                 items: [
@@ -80,16 +117,27 @@ export const createOrder = async (req: Request, res: Response) => {
                         currency_id: "ARS",
                     },
                 ],
+                payment_methods: {
+                    installments: 1,
+                    default_installments: 1,
+                },
                 external_reference: order.id,
                 back_urls: {
-                    success: `${process.env.FRONTEND_URL}/orders?clearCart=true`,
-                    failure: `${process.env.FRONTEND_URL}/checkout`,
-                    pending: `${process.env.FRONTEND_URL}/checkout`,
+                    success: `${checkoutUrls.frontendUrl}/orders?clearCart=true`,
+                    failure: `${checkoutUrls.frontendUrl}/checkout`,
+                    pending: `${checkoutUrls.frontendUrl}/checkout`,
                 },
                 auto_return: "approved",
-                notification_url: `${process.env.BACKEND_URL}/api/mercadopago/webhook`,
+                notification_url: checkoutUrls.notificationUrl,
             },
         });
+
+        if (!preferenceResponse.init_point) {
+            console.error("Mercado Pago preference response has no init_point", {
+                orderId: order.id,
+            });
+            return res.status(502).json({ message: "Unable to create payment checkout" });
+        }
 
         return res.json({
             url: preferenceResponse.init_point,
