@@ -37,14 +37,14 @@ export const createOrder = async (req: Request, res: Response) => {
 
     let checkoutUrls: { frontendUrl: string; notificationUrl: string } | undefined;
     if (paymentMethod === "card") {
-        const backendUrl = process.env.BACKEND_URL || process.env.SERVER_URL;
-        const frontendUrl = process.env.FRONTEND_URL || process.env.CLIENT_URL;
+        const backendUrl = process.env.SERVER_URL || process.env.SERVER_URL;
+        const frontendUrl = process.env.CLIENT_URL || process.env.CLIENT_URL;
 
         if (!preference || !backendUrl || !frontendUrl) {
             const missingConfiguration = [
                 !preference && "MP_ACCESS_TOKEN",
-                !backendUrl && "BACKEND_URL (or SERVER_URL)",
-                !frontendUrl && "FRONTEND_URL (or CLIENT_URL)",
+                !backendUrl && "SERVER_URL (or SERVER_URL)",
+                !frontendUrl && "CLIENT_URL (or CLIENT_URL)",
             ].filter(Boolean);
             console.error("Mercado Pago checkout configuration is incomplete", {
                 missing: missingConfiguration,
