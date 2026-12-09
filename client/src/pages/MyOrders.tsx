@@ -33,23 +33,41 @@ const MyOrders = () => {
       const { data } = await api.get(`/orders${params}`)
       setOrders(data.orders)
     } catch (error: any) {
-      toast.error(error.response.data.message || error?.message);
+      toast.error(error.response?.data?.message || error?.message);
     } finally {
       setLoading(false);
     }
   }
 
   useEffect(() => {
-    if (searchParams.get("clearCart")) {
-      clearCart();
-      setSearchParams({});
-      setTimeout(() => {
-        fetchOrders()
-      }, 2000)
-    } else {
-      fetchOrders()
+    const clearCartOnReturn = searchParams.get("clearCart") === "true";
+    const orderId = searchParams.get("order_id") || searchParams.get("external_reference");
+    const paymentId = searchParams.get("payment_id") || searchParams.get("collection_id");
+    const paymentStatus = searchParams.get("status") || searchParams.get("collection_status");
 
+    if (clearCartOnReturn) {
+      clearCart();
     }
+
+    const loadOrders = async () => {
+      let paymentConfirmed = false;
+      if (orderId && paymentId && paymentStatus === "approved") {
+        try {
+          await api.post(`/orders/${encodeURIComponent(orderId)}/confirm-payment`, { paymentId });
+          paymentConfirmed = true;
+        } catch (error: any) {
+          toast.error(error.response?.data?.message || error?.message || "Unable to confirm payment");
+        }
+      }
+
+      if (clearCartOnReturn && (!orderId || paymentConfirmed || paymentStatus !== "approved")) {
+        setSearchParams({}, { replace: true });
+      }
+
+      await fetchOrders();
+    };
+
+    void loadOrders();
   }, [activeTab])
 
 

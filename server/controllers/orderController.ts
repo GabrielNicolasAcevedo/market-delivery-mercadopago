@@ -2,6 +2,10 @@ import { Request, Response } from "express";
 import { prisma } from "../config/prisma.js";
 import { inngest } from "../inngest/index.js";
 import { MercadoPagoConfig, Preference } from "mercadopago";
+import {
+    MercadoPagoPaymentValidationError,
+    processMercadoPagoPayment,
+} from "../services/mercadopagoPayment.js";
 
 const preference = process.env.MP_ACCESS_TOKEN
     ? new Preference(new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN }))
@@ -37,14 +41,14 @@ export const createOrder = async (req: Request, res: Response) => {
 
     let checkoutUrls: { frontendUrl: string; notificationUrl: string } | undefined;
     if (paymentMethod === "card") {
-        const backendUrl = process.env.SERVER_URL || process.env.SERVER_URL;
-        const frontendUrl = process.env.CLIENT_URL || process.env.CLIENT_URL;
+        const backendUrl = process.env.SERVER_URL;
+        const frontendUrl = process.env.CLIENT_URL;
 
         if (!preference || !backendUrl || !frontendUrl) {
             const missingConfiguration = [
                 !preference && "MP_ACCESS_TOKEN",
-                !backendUrl && "SERVER_URL (or SERVER_URL)",
-                !frontendUrl && "CLIENT_URL (or CLIENT_URL)",
+                !backendUrl && "SERVER_URL",
+                !frontendUrl && "CLIENT_URL",
             ].filter(Boolean);
             console.error("Mercado Pago checkout configuration is incomplete", {
                 missing: missingConfiguration,
@@ -117,7 +121,7 @@ export const createOrder = async (req: Request, res: Response) => {
         const returnUrls = frontendUrl.protocol === "https:"
             ? {
                 back_urls: {
-                    success: `${checkoutUrls.frontendUrl}/orders?clearCart=true`,
+                    success: `${checkoutUrls.frontendUrl}/orders?clearCart=true&order_id=${encodeURIComponent(order.id)}`,
                     failure: `${checkoutUrls.frontendUrl}/checkout`,
                     pending: `${checkoutUrls.frontendUrl}/checkout`,
                 },
@@ -153,6 +157,12 @@ export const createOrder = async (req: Request, res: Response) => {
             return res.status(502).json({ message: "Unable to create payment checkout" });
         }
 
+        console.info("Mercado Pago preference created", {
+            orderId: order.id,
+            preferenceId: preferenceResponse.id,
+            notificationUrl: checkoutUrls.notificationUrl,
+        });
+
         return res.json({
             url: preferenceResponse.init_point,
         });
@@ -184,6 +194,60 @@ export const createOrder = async (req: Request, res: Response) => {
         }
     });
 }
+
+export const confirmMercadoPagoOrder = async (req: Request, res: Response) => {
+    const orderId = req.params.id as string;
+    const paymentId = req.body?.paymentId;
+
+    if (typeof paymentId !== "string" || paymentId.length === 0) {
+        return res.status(400).json({ message: "Missing Mercado Pago payment ID" });
+    }
+
+    const order = await prisma.order.findFirst({
+        where: {
+            id: orderId,
+            userId: req.user!.id,
+            paymentMethod: "card",
+        },
+    });
+
+    if (!order) {
+        return res.status(404).json({ message: "Order not found" });
+    }
+
+    try {
+        const result = await processMercadoPagoPayment(paymentId, order.id);
+        if (!result.approved) {
+            return res.status(409).json({ message: "Mercado Pago has not approved this payment yet" });
+        }
+
+        const updatedOrder = await prisma.order.findUnique({
+            where: { id: order.id },
+        });
+
+        if (!updatedOrder?.isPaid) {
+            console.error("Approved Mercado Pago payment did not update its order", {
+                orderId: order.id,
+                paymentId,
+            });
+            return res.status(500).json({ message: "Unable to confirm the order payment" });
+        }
+
+        return res.json({ order: updatedOrder });
+    } catch (error) {
+        if (error instanceof MercadoPagoPaymentValidationError) {
+            console.warn("Rejected Mercado Pago return confirmation", {
+                orderId: order.id,
+                paymentId,
+                reason: error.message,
+            });
+            return res.status(409).json({ message: "Payment does not match this order" });
+        }
+
+        console.error("Mercado Pago return confirmation error:", error);
+        return res.status(502).json({ message: "Unable to verify payment with Mercado Pago" });
+    }
+};
 
 // Get user's orders
 // GET /api/orders
