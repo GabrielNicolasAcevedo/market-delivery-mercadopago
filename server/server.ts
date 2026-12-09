@@ -10,6 +10,7 @@ import { inngest, functions } from "./inngest/index.js"
 import addressRouter from "./routes/addressRouter.js";
 import adminRouter from "./routes/adminRoutes.js";
 import deliveryPartnerRouter from "./routes/deliveryPartnerRoutes.js";
+import { mercadopagoWebhook } from "./controllers/mercadopagoWebhook.js";
 
 const app = express();
 
@@ -17,6 +18,8 @@ const app = express();
 // Middleware
 app.use(cors())
 app.use(express.json());
+
+app.post("/api/mercadopago/webhook", mercadopagoWebhook);
 
 const port = process.env.PORT || 5000;
 
